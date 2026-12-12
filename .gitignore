@@ -1,3 +1,3 @@
-capture-*.png
-autotest-*.png
+/capture-*.png
+/autotest-*.png
 dist/

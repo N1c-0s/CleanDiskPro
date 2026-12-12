@@ -4,6 +4,14 @@
 
 Nettoyeur de disque avancé pour **Windows 10 / 11**, avec interface graphique. Il va plus loin que l'outil « Nettoyage de disque » de Windows. Rien à installer : il utilise PowerShell, déjà présent sur Windows.
 
+## Aperçu
+
+Captures prises automatiquement par l'autotest sur Windows, à chaque version :
+
+![Onglet Nettoyage](docs/capture-nettoyage.png)
+
+![Onglet Carte du disque](docs/capture-carte.png)
+
 ## Installation
 
 **Le plus simple : l'application .exe**
