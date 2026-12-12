@@ -14,20 +14,29 @@
     Utilisation : double-cliquer sur « Lancer DiskCleaner Pro.bat »
     Mode automatique (sans interface) : powershell -ExecutionPolicy Bypass -File DiskCleanerPro.ps1 -Auto
 #>
-param([switch]$Auto)
+param([switch]$Auto, [switch]$SelfTest)
 
 $ErrorActionPreference = 'Continue'
 $AppName    = 'DiskCleaner Pro'
-$AppVersion = '1.1'
+$AppVersion = '1.2'
+
+# ------------------------------------------------------------------ Chemin du programme (.ps1 ou .exe compilé)
+$SelfPath = if ($PSCommandPath) { $PSCommandPath } else { [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName }
+$SelfDir  = Split-Path -Parent $SelfPath
+$IsExe    = $SelfPath -like '*.exe'
 
 # ------------------------------------------------------------------ Élévation
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 
-if (-not $IsAdmin -and -not $Auto) {
+if (-not $IsAdmin -and -not $Auto -and -not $SelfTest) {
     try {
-        Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ErrorAction Stop -ArgumentList @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$PSCommandPath`"")
+        if ($IsExe) {
+            Start-Process -FilePath $SelfPath -Verb RunAs -ErrorAction Stop
+        } else {
+            Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ErrorAction Stop -ArgumentList @(
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$SelfPath`"")
+        }
         exit
     } catch {
         # UAC refusé : on continue en mode limité
@@ -47,10 +56,19 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Text;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Text;
+using System.Windows.Forms;
 
 public class DCResult { public long Bytes; public long Files; public long Failed; }
 public class DCLargeFile { public string Path; public long Size; public DateTime Modified; }
 public class DCProcResult { public int ExitCode; public string Output; }
+public class DCNode
+{
+    public string Name; public string Path; public long Size; public long Files;
+    public bool IsFiles; public bool IsOther; public DCNode Parent;
+    public List<DCNode> Children = new List<DCNode>();
+}
 
 public static class DCCore
 {
@@ -173,6 +191,7 @@ public static class DCCore
                 {
                     try
                     {
+                        Interlocked.Add(ref Processed, f.Length);
                         if (f.Length >= minBytes)
                         {
                             DCLargeFile lf = new DCLargeFile();
@@ -188,6 +207,80 @@ public static class DCCore
         list.Sort(delegate (DCLargeFile a, DCLargeFile b) { return b.Size.CompareTo(a.Size); });
         if (list.Count > max) list.RemoveRange(max, list.Count - max);
         return list;
+    }
+
+    // ---- Carte du disque : tailles cumulées de chaque dossier
+    public static long MinKeep = 1048576;   // dossiers < 1 Mo regroupés dans « (autres) »
+
+    public static DCNode BuildTree(string root)
+    {
+        DCNode result = null;
+        // pile de 64 Mo : certaines arborescences (node_modules...) sont très profondes
+        Thread t = new Thread(delegate () { result = BuildDir(new DirectoryInfo(root), null); }, 64 * 1024 * 1024);
+        t.Start(); t.Join();
+        return result;
+    }
+
+    static int BySizeDesc(DCNode a, DCNode b) { return b.Size.CompareTo(a.Size); }
+
+    static DCNode BuildDir(DirectoryInfo d, DCNode parent)
+    {
+        DCNode node = new DCNode();
+        node.Name = parent == null ? d.FullName : d.Name;
+        node.Path = d.FullName; node.Parent = parent;
+        Current = d.FullName;
+        Interlocked.Increment(ref Dirs);
+        if (Cancel) return node;
+
+        long fs = 0, fc = 0;
+        try
+        {
+            foreach (FileInfo f in d.EnumerateFiles())
+            {
+                try { long l = f.Length; fs += l; fc++; Interlocked.Add(ref Processed, l); } catch { }
+            }
+        }
+        catch { }
+
+        List<DCNode> subs = new List<DCNode>();
+        try
+        {
+            foreach (DirectoryInfo sub in d.EnumerateDirectories())
+            {
+                if (Cancel) break;
+                if ((sub.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                DCNode c = BuildDir(sub, node);
+                node.Size += c.Size; node.Files += c.Files;
+                subs.Add(c);
+            }
+        }
+        catch { }
+
+        node.Size += fs; node.Files += fc;
+        if (fs > 0)
+        {
+            DCNode fn = new DCNode();
+            fn.Name = "[fichiers]"; fn.Path = d.FullName; fn.Size = fs; fn.Files = fc; fn.IsFiles = true; fn.Parent = node;
+            subs.Add(fn);
+        }
+        subs.Sort(BySizeDesc);
+        DCNode other = null;
+        for (int i = 0; i < subs.Count; i++)
+        {
+            DCNode c = subs[i];
+            if (c.Size <= 0) continue;
+            if (i < 80 && c.Size >= MinKeep) node.Children.Add(c);
+            else
+            {
+                if (other == null)
+                {
+                    other = new DCNode(); other.Name = "(autres)"; other.Path = d.FullName; other.IsOther = true; other.Parent = node;
+                }
+                other.Size += c.Size; other.Files += c.Files;
+            }
+        }
+        if (other != null) { node.Children.Add(other); node.Children.Sort(BySizeDesc); }
+        return node;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -276,7 +369,191 @@ public static class DCNative
     [DllImport("user32.dll")]   public static extern bool SetProcessDPIAware();
 }
 '@
-if (-not ('DCCore' -as [type])) { Add-Type -TypeDefinition $CSharp -Language CSharp }
+# Contrôle « Carte du disque » (treemap squarifié, dessiné en C#)
+$CSharpUI = @'
+public class DCTreemap : Control
+{
+    class Hit { public RectangleF R; public DCNode N; public int Depth; }
+
+    DCNode root, current, hover;
+    readonly List<Hit> hits = new List<Hit>();
+    readonly ToolTip tip = new ToolTip();
+    public string EmptyText = "Choisissez un dossier ou un disque, puis cliquez sur « Analyser ».";
+    public event EventHandler NodeChanged;
+
+    static readonly int[] Pal = { 0x378ADD, 0x1D9E75, 0xD85A30, 0x7F77DD, 0xBA7517, 0xD4537E, 0x639922, 0x185FA5, 0x993C1D, 0x534AB7 };
+    static Color Hex(int v) { return Color.FromArgb((v >> 16) & 255, (v >> 8) & 255, v & 255); }
+
+    public DCTreemap()
+    {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                 ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
+        BackColor = Color.White;
+        Font = new Font("Segoe UI", 8.5f);
+        tip.InitialDelay = 250; tip.ReshowDelay = 80; tip.AutoPopDelay = 15000;
+    }
+
+    public DCNode Current { get { return current; } }
+    public DCNode Root { get { return root; } }
+
+    public void SetRoot(DCNode r) { root = r; current = r; hover = null; Invalidate(); Raise(); }
+    public void GoUp() { if (current != null && current.Parent != null) { current = current.Parent; hover = null; Invalidate(); Raise(); } }
+    public void Open(DCNode n) { if (n != null && n.Children.Count > 0) { current = n; hover = null; Invalidate(); Raise(); } }
+    void Raise() { EventHandler h = NodeChanged; if (h != null) h(this, EventArgs.Empty); }
+
+    protected override void OnPaint(PaintEventArgs e) { Render(e.Graphics, ClientRectangle); }
+
+    public void Render(Graphics g, Rectangle bounds)
+    {
+        g.Clear(BackColor);
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        hits.Clear();
+        if (current == null || current.Size <= 0 || current.Children.Count == 0)
+        {
+            TextRenderer.DrawText(g, current == null ? EmptyText : "Dossier vide", Font, bounds, Color.Gray,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            return;
+        }
+        RectangleF area = new RectangleF(bounds.X + 1, bounds.Y + 1, bounds.Width - 2, bounds.Height - 2);
+        int i = 0;
+        foreach (KeyValuePair<DCNode, RectangleF> kv in Squarify(current.Children, area))
+        {
+            DCNode n = kv.Key;
+            Color c = n.IsFiles ? Hex(0x878787) : n.IsOther ? Hex(0xB3B3B3) : Hex(Pal[i++ % Pal.Length]);
+            DrawNode(g, n, kv.Value, c, 1);
+        }
+    }
+
+    void DrawNode(Graphics g, DCNode n, RectangleF r, Color c, int depth)
+    {
+        if (r.Width < 1.5f || r.Height < 1.5f) return;
+        Hit h = new Hit(); h.R = r; h.N = n; h.Depth = depth; hits.Add(h);
+        using (SolidBrush b = new SolidBrush(c)) g.FillRectangle(b, r);
+        using (Pen p = new Pen(BackColor, depth == 1 ? 2f : 1f)) g.DrawRectangle(p, r.X, r.Y, r.Width, r.Height);
+
+        Color tc = Luma(c) > 160 ? Color.FromArgb(35, 35, 35) : Color.White;
+        string label = n.Name + "  " + DCCore.Fmt(n.Size);
+        int th = Font.Height + 4;
+        TextFormatFlags tf = TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
+        bool showKids = n.Children.Count > 0 && depth < 3 && r.Width > 50 && r.Height > th + 24;
+        if (r.Width > 36 && r.Height > th - 2)
+        {
+            Rectangle tr = Rectangle.Round(new RectangleF(r.X + 3, r.Y + 2, r.Width - 6, th));
+            TextRenderer.DrawText(g, label, Font, tr, tc, tf);
+        }
+        if (showKids)
+        {
+            RectangleF inner = new RectangleF(r.X + 3, r.Y + th, r.Width - 6, r.Height - th - 3);
+            foreach (KeyValuePair<DCNode, RectangleF> kv in Squarify(n.Children, inner))
+            {
+                Color cc = (kv.Key.IsFiles || kv.Key.IsOther) ? Mix(c, Color.Gray, 0.45f) : c;
+                DrawNode(g, kv.Key, kv.Value, Mix(cc, Color.White, 0.2f), depth + 1);
+            }
+        }
+    }
+
+    static int Luma(Color c) { return (c.R * 299 + c.G * 587 + c.B * 114) / 1000; }
+    static Color Mix(Color a, Color b, float f)
+    {
+        return Color.FromArgb((int)(a.R + (b.R - a.R) * f), (int)(a.G + (b.G - a.G) * f), (int)(a.B + (b.B - a.B) * f));
+    }
+
+    static int BySizeDesc(DCNode a, DCNode b) { return b.Size.CompareTo(a.Size); }
+
+    // Algorithme « squarified treemap » (Bruls, Huizing, van Wijk)
+    static List<KeyValuePair<DCNode, RectangleF>> Squarify(List<DCNode> nodes, RectangleF r)
+    {
+        List<KeyValuePair<DCNode, RectangleF>> res = new List<KeyValuePair<DCNode, RectangleF>>();
+        List<DCNode> items = new List<DCNode>();
+        double total = 0;
+        foreach (DCNode n in nodes) if (n.Size > 0) { items.Add(n); total += n.Size; }
+        if (items.Count == 0 || r.Width <= 1 || r.Height <= 1) return res;
+        items.Sort(BySizeDesc);
+        double scale = (double)r.Width * r.Height / total;
+        double x = r.X, y = r.Y, w = r.Width, h = r.Height;
+        int i = 0;
+        while (i < items.Count)
+        {
+            double side = Math.Min(w, h);
+            if (side <= 0) break;
+            int j = i; double sum = 0, worst = double.MaxValue;
+            double big = items[i].Size * scale;
+            while (j < items.Count)
+            {
+                double a = items[j].Size * scale;
+                double ns = sum + a;
+                double nw = Math.Max(side * side * big / (ns * ns), (ns * ns) / (side * side * a));
+                if (j > i && nw > worst) break;
+                worst = nw; sum = ns; j++;
+            }
+            if (w >= h)
+            {
+                double cw = sum / h, yy = y;
+                for (int k = i; k < j; k++)
+                {
+                    double hh = items[k].Size * scale / cw;
+                    res.Add(new KeyValuePair<DCNode, RectangleF>(items[k], new RectangleF((float)x, (float)yy, (float)cw, (float)hh)));
+                    yy += hh;
+                }
+                x += cw; w -= cw;
+            }
+            else
+            {
+                double rh = sum / w, xx = x;
+                for (int k = i; k < j; k++)
+                {
+                    double ww = items[k].Size * scale / rh;
+                    res.Add(new KeyValuePair<DCNode, RectangleF>(items[k], new RectangleF((float)xx, (float)y, (float)ww, (float)rh)));
+                    xx += ww;
+                }
+                y += rh; h -= rh;
+            }
+            i = j;
+        }
+        return res;
+    }
+
+    Hit HitAt(Point p)
+    {
+        for (int k = hits.Count - 1; k >= 0; k--) if (hits[k].R.Contains(p)) return hits[k];
+        return null;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        Hit h = HitAt(e.Location);
+        DCNode n = h == null ? null : h.N;
+        if (n == hover) return;
+        hover = n;
+        if (n == null) { tip.SetToolTip(this, null); Cursor = Cursors.Default; return; }
+        string kind = n.IsFiles ? "Fichiers situés directement dans :\n" : n.IsOther ? "Petits éléments regroupés dans :\n" : "";
+        string pct = current != null && current.Size > 0 ? "  (" + (100.0 * n.Size / current.Size).ToString("0.#") + " %)" : "";
+        tip.SetToolTip(this, kind + n.Path + "\n" + DCCore.Fmt(n.Size) + pct + "  -  " + n.Files.ToString("N0") + " fichier(s)");
+        DCNode t = n; while (t != null && t.Children.Count == 0) t = t.Parent;
+        Cursor = (t != null && t != current) ? Cursors.Hand : Cursors.Default;
+    }
+
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = null; tip.SetToolTip(this, null); }
+
+    protected override void OnMouseClick(MouseEventArgs e)
+    {
+        base.OnMouseClick(e);
+        if (e.Button == MouseButtons.Right) { GoUp(); return; }
+        if (e.Button != MouseButtons.Left) return;
+        Hit h = HitAt(e.Location);
+        if (h == null) return;
+        DCNode t = h.N;
+        while (t != null && t.Children.Count == 0) t = t.Parent;   // dossier cliqué le plus profond ayant du contenu
+        if (t != null && t != current) Open(t);
+    }
+}
+'@
+
+if (-not ('DCCore' -as [type])) {
+    Add-Type -TypeDefinition ($CSharp + "`n" + $CSharpUI) -Language CSharp -ReferencedAssemblies System.Windows.Forms, System.Drawing
+}
+
 
 # ------------------------------------------------------------------ Catégories
 $LA = $env:LOCALAPPDATA; $RA = $env:APPDATA; $WD = $env:windir; $PD = $env:ProgramData
@@ -591,13 +868,19 @@ $Worker = {
             }
             Send @{ T = 'total'; Bytes = $grand }
         }
-        elseif ($Mode -eq 'large') {
-            $sync.TotalWeight = 0.0
-            [DCCore]::ResetCounters()
+        elseif ($Mode -eq 'large' -or $Mode -eq 'map') {
+            # pour un disque entier, l'espace utilisé sert de total : % et temps restant fiables
+            if ($Opts.Expected -gt 0) { $sync.TotalWeight = [double]$Opts.Expected; Begin-Step ([double]$Opts.Expected) 'bytes' }
+            else { $sync.TotalWeight = 0.0; [DCCore]::ResetCounters() }
             $sync.ShowCurrent = $true
-            $list = [DCCore]::FindLarge($Opts.Root, [long]$Opts.MinBytes, 1000)
+            if ($Mode -eq 'large') {
+                $list = [DCCore]::FindLarge($Opts.Root, [long]$Opts.MinBytes, 1000)
+                Send @{ T = 'large'; Items = $list }
+            } else {
+                $tree = [DCCore]::BuildTree($Opts.Root)
+                Send @{ T = 'map'; Tree = $tree }
+            }
             $sync.ShowCurrent = $false
-            Send @{ T = 'large'; Items = $list }
         }
     } catch {
         Log "Erreur : $($_.Exception.Message)" 'Red'
@@ -609,6 +892,63 @@ $sync = [hashtable]::Synchronized(@{
     Progress = 0; Status = ''; ShowCurrent = $false
     TotalWeight = 0.0; DoneWeight = 0.0; CurWeight = 0.0; CurKind = 'none'
 })
+
+# ------------------------------------------------------------------ Autotest (utilisé par GitHub Actions)
+$script:fail = 0
+function Test-Check([bool]$Cond, [string]$Name) {
+    if ($Cond) { Write-Output "[OK]    $Name" } else { Write-Output "[ECHEC] $Name"; $script:fail++ }
+}
+if ($SelfTest) {
+    Write-Output "$AppName $AppVersion - autotest ($([Environment]::OSVersion.VersionString), PowerShell $($PSVersionTable.PSVersion))"
+    $t = Join-Path ([System.IO.Path]::GetTempPath()) ('dcp_' + [guid]::NewGuid().ToString('N'))
+    $target = "$t-cible"
+    try {
+        $null = New-Item -ItemType Directory -Path "$t\a\b" -Force
+        [System.IO.File]::WriteAllBytes("$t\a\b\x.bin", (New-Object byte[] 5000))
+        [System.IO.File]::WriteAllBytes("$t\big.bin", (New-Object byte[] (3MB)))
+        [System.IO.File]::WriteAllBytes("$t\old.tmp", (New-Object byte[] 100))
+        (Get-Item -LiteralPath "$t\old.tmp").LastWriteTime = (Get-Date).AddDays(-3)
+
+        $m = [DCCore]::Measure($t, 0)
+        Test-Check ($m.Files -eq 3 -and $m.Bytes -eq (5000 + 3MB + 100)) 'Moteur : mesure'
+        $m = [DCCore]::Measure($t, 24)
+        Test-Check ($m.Files -eq 1 -and $m.Bytes -eq 100) "Moteur : filtre d'age"
+        $l = [DCCore]::FindLarge($t, 1MB, 10)
+        Test-Check ($l.Count -eq 1 -and $l[0].Size -eq 3MB) 'Moteur : gros fichiers'
+        $tree = [DCCore]::BuildTree($t)
+        Test-Check ($tree.Size -eq (5000 + 3MB + 100) -and $tree.Files -eq 3) 'Moteur : carte du disque'
+
+        # Sécurité : une jonction ne doit jamais être suivie
+        $null = New-Item -ItemType Directory -Path $target -Force
+        [System.IO.File]::WriteAllBytes("$target\garder.txt", (New-Object byte[] 10))
+        $null = New-Item -ItemType Junction -Path "$t\lien" -Target $target
+        $d = [DCCore]::Delete($t, 0, $false)
+        Test-Check ($d.Files -eq 3 -and (Test-Path -LiteralPath $t) -and -not (Test-Path -LiteralPath "$t\a")) 'Moteur : suppression'
+        Test-Check (Test-Path -LiteralPath "$target\garder.txt") 'Securite : jonction non suivie'
+    } catch {
+        Test-Check $false "Moteur : $($_.Exception.Message)"
+    } finally {
+        try { if (Test-Path -LiteralPath "$t\lien") { [System.IO.Directory]::Delete("$t\lien", $false) } } catch { }
+        Remove-Item -LiteralPath $t, $target -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    Test-Check (([DCCore]::QueryRecycleBin()).Count -eq 2) 'Corbeille : interrogation'
+    Test-Check ([DCCore]::Fmt(1536) -match '^1[.,]5 Ko$') 'Format des tailles'
+    try {
+        $r = [DCCore]::RunDism('/English /?')
+        Test-Check ($r.Output.Length -gt 100) 'DISM : execution et lecture de la sortie'
+    } catch { Test-Check $false "DISM : $($_.Exception.Message)" }
+
+    # Analyse réelle de toutes les catégories sur la machine
+    & $Worker 'scan' $Categories @{ TempAge = $true; AnalyzeDism = $false; Sizes = @{} }
+    $items = 0; $errs = @(); $m = $null
+    while ($sync.Q.TryDequeue([ref]$m)) {
+        if ($m.T -eq 'item') { $items++; Write-Output ('          {0,-10} {1}' -f $m.Id, [DCCore]::Fmt([Math]::Max(0, $m.Bytes))) }
+        elseif ($m.T -eq 'log' -and $m.Color -eq 'Red') { $errs += $m.Text }
+    }
+    foreach ($e in $errs) { Write-Output "          $e" }
+    Test-Check ($items -eq @($Categories | Where-Object { $_.Kind -ne 'dism' }).Count -and $errs.Count -eq 0) "Analyse de toutes les categories ($items)"
+}
 
 # ------------------------------------------------------------------ Mode automatique (tâche planifiée)
 if ($Auto) {
@@ -625,8 +965,9 @@ if ($Auto) {
 }
 
 # ------------------------------------------------------------------ Interface graphique
-try { [void][DCNative]::ShowWindow([DCNative]::GetConsoleWindow(), 0) } catch { }
+if (-not $SelfTest) { try { [void][DCNative]::ShowWindow([DCNative]::GetConsoleWindow(), 0) } catch { } }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
+
 [System.Windows.Forms.Application]::EnableVisualStyles()
 try { [void][DCNative]::SetProcessDPIAware() } catch { }
 
@@ -686,7 +1027,12 @@ $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object System.Drawing.Font('Segoe UI', 9)
 $form.BackColor = [System.Drawing.Color]::White
 $form.AutoScaleMode = 'None'
-try { $form.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon("$env:windir\System32\cleanmgr.exe") } catch { }
+try {
+    $icoFile = Join-Path $SelfDir 'assets\icon.ico'
+    if (Test-Path -LiteralPath $icoFile) { $form.Icon = New-Object System.Drawing.Icon($icoFile) }
+    elseif ($IsExe) { $form.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon($SelfPath) }
+    else { $form.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon("$env:windir\System32\cleanmgr.exe") }
+} catch { }
 
 # --- En-tête
 $header = New-Object System.Windows.Forms.Panel
@@ -762,11 +1108,12 @@ $tabs.Dock = 'Fill'
 $tabs.Padding = [System.Drawing.Point]::new((S 14), (S 5))
 $tabClean = New-Object System.Windows.Forms.TabPage; $tabClean.Text = 'Nettoyage'
 $tabLarge = New-Object System.Windows.Forms.TabPage; $tabLarge.Text = 'Gros fichiers'
-foreach ($t in $tabClean, $tabLarge) {
+$tabMap   = New-Object System.Windows.Forms.TabPage; $tabMap.Text = 'Carte du disque'
+foreach ($t in $tabClean, $tabMap, $tabLarge) {
     $t.BackColor = [System.Drawing.Color]::White
     $t.Padding = [System.Windows.Forms.Padding]::new((S 8))
 }
-$tabs.TabPages.AddRange(@($tabClean, $tabLarge))
+$tabs.TabPages.AddRange(@($tabClean, $tabMap, $tabLarge))
 
 # ============ Onglet Nettoyage
 $bar1 = New-Flow 44
@@ -876,6 +1223,36 @@ $tabLarge.Controls.Add($lv2)
 $tabLarge.Controls.Add($bar4)
 $tabLarge.Controls.Add($bar3)
 
+# ============ Onglet Carte du disque
+$bar5 = New-Flow 44
+$txtMapRoot = New-Object System.Windows.Forms.TextBox
+$txtMapRoot.Width = S 300; $txtMapRoot.Text = "$env:SystemDrive\"
+$txtMapRoot.Margin = [System.Windows.Forms.Padding]::new((S 3), (S 7), (S 3), 0)
+$btnMapBrowse = New-Btn 'Parcourir...' 100
+$btnMap       = New-Btn 'Analyser' 110 -Primary
+$btnCancel3   = New-Btn 'Annuler' 90
+$btnCancel3.Enabled = $false
+$btnUp        = New-Btn 'Remonter' 100
+$btnMapOpen   = New-Btn 'Ouvrir dans l''Explorateur' 190
+$bar5.Controls.AddRange(@((New-Lbl 'Dossier ou disque :'), $txtMapRoot, $btnMapBrowse, $btnMap, $btnCancel3,
+    (New-Lbl '   '), $btnUp, $btnMapOpen))
+
+$bar6 = New-Flow 30
+$lblCrumb = New-Lbl ''
+$lblCrumb.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 9.5)
+$lblCrumb.Margin = [System.Windows.Forms.Padding]::new((S 6), (S 4), (S 2), 0)
+$lblHint = New-Lbl 'Clic : ouvrir un dossier   ·   Clic droit : remonter   ·   Survol : détails'
+$lblHint.ForeColor = [System.Drawing.Color]::Gray
+$lblHint.Margin = [System.Windows.Forms.Padding]::new((S 18), (S 5), (S 2), 0)
+$bar6.Controls.AddRange(@($lblCrumb, $lblHint))
+
+$treemap = New-Object DCTreemap
+$treemap.Dock = 'Fill'
+
+$tabMap.Controls.Add($treemap)
+$tabMap.Controls.Add($bar6)
+$tabMap.Controls.Add($bar5)
+
 $form.Controls.Add($tabs)
 $form.Controls.Add($statusPanel)
 $form.Controls.Add($header)
@@ -926,10 +1303,10 @@ function Get-Opts {
 function Set-Busy([bool]$b) {
     $script:busy = $b
     foreach ($ctl in @($btnScan, $btnClean, $btnRec, $btnAll, $btnNone, $btnSchedule, $btnFind, $btnBrowse,
-                       $btnRecycle, $btnKill, $chkAge)) { $ctl.Enabled = -not $b }
+                       $btnRecycle, $btnKill, $chkAge, $btnMap, $btnMapBrowse)) { $ctl.Enabled = -not $b }
     $chkRestore.Enabled = (-not $b) -and $IsAdmin
     $chkReset.Enabled = (-not $b) -and $IsAdmin
-    $btnCancel.Enabled = $b; $btnCancel2.Enabled = $b
+    $btnCancel.Enabled = $b; $btnCancel2.Enabled = $b; $btnCancel3.Enabled = $b
     if ($b) { $form.Cursor = [System.Windows.Forms.Cursors]::AppStarting }
     else {
         $form.Cursor = [System.Windows.Forms.Cursors]::Default
@@ -994,6 +1371,10 @@ function Read-Queue {
             }
             'total'   { $script:lastFreed = [long]$m.Bytes }
             'large'   { Fill-Large $m.Items }
+            'map'     {
+                $treemap.SetRoot($m.Tree)
+                if ($m.Tree) { Write-Log ('Carte du disque : {0} analysés ({1:N0} fichiers).' -f [DCCore]::Fmt($m.Tree.Size), $m.Tree.Files) 'DarkBlue' }
+            }
         }
     }
 }
@@ -1038,6 +1419,27 @@ function Update-Progress {
         $txt += '  ·  estimation...'
     }
     $lblEta.Text = $txt
+}
+
+function Get-ExpectedBytes([string]$Root) {
+    try {
+        $full = [System.IO.Path]::GetFullPath($Root)
+        $drv = [System.IO.Path]::GetPathRoot($full)
+        if ($full.TrimEnd('\') -eq $drv.TrimEnd('\')) {
+            $d = New-Object System.IO.DriveInfo($drv)
+            return [long]($d.TotalSize - $d.TotalFreeSpace)
+        }
+    } catch { }
+    return [long]0
+}
+
+function Update-Crumb {
+    $n = $treemap.Current
+    if (-not $n) { $lblCrumb.Text = ''; return }
+    $parts = @(); $x = $n
+    while ($x) { $parts = @($x.Name) + $parts; $x = $x.Parent }
+    $lblCrumb.Text = ($parts -join '  ›  ') + '     ' + [DCCore]::Fmt($n.Size) + ('  ·  {0:N0} fichiers' -f $n.Files)
+    $btnUp.Enabled = [bool]$n.Parent
 }
 
 function Start-Scan {
@@ -1141,11 +1543,15 @@ $btnSchedule.Add_Click({
     }
     $q = "Planifier un nettoyage automatique chaque dimanche à 12:00 ?`n`n" +
          "Seuls les éléments « recommandés » sont nettoyés, sans interface (ni Corbeille, ni DISM, ni Windows.old).`n" +
-         "Journal : $LogFile`n`nNe déplacez pas le script après la planification."
+         "Journal : $LogFile`n`nNe déplacez pas le programme après la planification."
     if ((MsgBox $q 'YesNo' 'Question') -ne 'Yes') { return }
     try {
-        $action    = New-ScheduledTaskAction -Execute 'powershell.exe' `
-                        -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Auto"
+        if ($IsExe) {
+            $action = New-ScheduledTaskAction -Execute $SelfPath -Argument '-Auto'
+        } else {
+            $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+                        -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$SelfPath`" -Auto"
+        }
         $trigger   = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At '12:00'
         $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) `
                         -LogonType Interactive -RunLevel Highest
@@ -1169,8 +1575,9 @@ $btnBrowse.Add_Click({
 $btnFind.Add_Click({
     if (-not (Test-Path -LiteralPath $txtRoot.Text -PathType Container)) { [void](MsgBox 'Dossier introuvable.' 'OK' 'Warning'); return }
     $lv2.Items.Clear(); $lblLarge.Text = 'Recherche en cours...'
-    $progress.Style = 'Marquee'
-    $opts = @{ Root = $txtRoot.Text; MinBytes = ([long]$numMin.Value * 1MB) }
+    $expected = Get-ExpectedBytes $txtRoot.Text
+    if ($expected -le 0) { $progress.Style = 'Marquee' }
+    $opts = @{ Root = $txtRoot.Text; MinBytes = ([long]$numMin.Value * 1MB); Expected = $expected }
     Start-Worker 'large' @() $opts { }
 })
 
@@ -1207,6 +1614,34 @@ function Remove-SelectedLarge([bool]$Permanent) {
 $btnRecycle.Add_Click({ Remove-SelectedLarge $false })
 $btnKill.Add_Click({ Remove-SelectedLarge $true })
 
+# --- Carte du disque
+$btnMapBrowse.Add_Click({
+    $d = New-Object System.Windows.Forms.FolderBrowserDialog
+    $d.Description = 'Dossier ou disque à cartographier'
+    if (Test-Path -LiteralPath $txtMapRoot.Text) { $d.SelectedPath = $txtMapRoot.Text }
+    if ($d.ShowDialog($form) -eq 'OK') { $txtMapRoot.Text = $d.SelectedPath }
+})
+$btnMap.Add_Click({
+    if (-not (Test-Path -LiteralPath $txtMapRoot.Text -PathType Container)) { [void](MsgBox 'Dossier introuvable.' 'OK' 'Warning'); return }
+    $expected = Get-ExpectedBytes $txtMapRoot.Text
+    if ($expected -le 0) { $progress.Style = 'Marquee' }
+    $treemap.EmptyText = 'Analyse en cours...'
+    $treemap.SetRoot($null)
+    Write-Log "Carte du disque : analyse de $($txtMapRoot.Text)..." 'Gray'
+    Start-Worker 'map' @() @{ Root = [System.IO.Path]::GetFullPath($txtMapRoot.Text); Expected = $expected } {
+        $treemap.EmptyText = 'Choisissez un dossier ou un disque, puis cliquez sur « Analyser ».'
+        $treemap.Invalidate()
+    }
+})
+$btnCancel3.Add_Click($cancelAction)
+$btnUp.Add_Click({ $treemap.GoUp() })
+$btnMapOpen.Add_Click({
+    $n = $treemap.Current
+    if ($n) { Start-Process explorer.exe -ArgumentList "`"$($n.Path)`"" }
+})
+$treemap.Add_NodeChanged({ Update-Crumb })
+$btnUp.Enabled = $false
+
 # --- Minuterie : remonte les messages du travailleur vers l'interface
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 150
@@ -1222,6 +1657,7 @@ $timer.Add_Tick({
 
 $form.Add_Shown({
     $split.SplitterDistance = [int]($split.Height * 0.66)
+    if ($SelfTest) { return }
     Update-Drive
     Write-Log "$AppName $AppVersion démarré." 'DarkBlue'
     if (-not $IsAdmin) { Write-Log 'Mode limité : les éléments grisés nécessitent les droits administrateur.' 'DarkOrange' }
@@ -1229,6 +1665,41 @@ $form.Add_Shown({
     Start-Scan
 })
 $form.Add_FormClosing({ if ($script:job) { [DCCore]::Cancel = $true }; $timer.Stop() })
+
+if ($SelfTest) {
+    try {
+        $form.Show()
+        [System.Windows.Forms.Application]::DoEvents()
+        Test-Check ($lv.Items.Count -eq $Categories.Count) 'Interface : construction'
+
+        # vraie analyse affichée dans l'interface
+        & $Worker 'scan' $Categories @{ TempAge = $true; AnalyzeDism = $false; Sizes = @{} }
+        Read-Queue; Update-Drive
+        $sync.TotalWeight = 100.0; $sync.DoneWeight = 38.0; $sync.CurKind = 'none'
+        $script:jobStart = [DateTime]::Now.AddSeconds(-52); Update-Progress
+        $lblStatus.Text = 'Capture automatique (autotest)'
+        [System.Windows.Forms.Application]::DoEvents()
+        $bmp = New-Object System.Drawing.Bitmap($form.Width, $form.Height)
+        $form.DrawToBitmap($bmp, [System.Drawing.Rectangle]::new(0, 0, $form.Width, $form.Height))
+        $bmp.Save((Join-Path $SelfDir 'capture-nettoyage.png'), [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+
+        # carte du disque sur le dossier Windows
+        $tabs.SelectedTab = $tabMap
+        $demo = [DCCore]::BuildTree($env:windir)
+        $treemap.SetRoot($demo)
+        [System.Windows.Forms.Application]::DoEvents()
+        Test-Check ($demo.Size -gt 0 -and $lblCrumb.Text.Length -gt 0) "Interface : carte du disque ($([DCCore]::Fmt($demo.Size)))"
+        $bmp = New-Object System.Drawing.Bitmap($form.Width, $form.Height)
+        $form.DrawToBitmap($bmp, [System.Drawing.Rectangle]::new(0, 0, $form.Width, $form.Height))
+        $bmp.Save((Join-Path $SelfDir 'capture-carte.png'), [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+        $form.Close()
+    } catch {
+        Test-Check $false "Interface : $($_.Exception.Message)"
+    }
+    $form.Dispose()
+    if ($script:fail -eq 0) { Write-Output 'AUTOTEST REUSSI' } else { Write-Output "AUTOTEST : $($script:fail) echec(s)" }
+    exit $script:fail
+}
 
 [void]$form.ShowDialog()
 $form.Dispose()

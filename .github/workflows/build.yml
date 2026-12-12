@@ -1,0 +1,106 @@
+name: Vérification et build Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Vérifier la syntaxe PowerShell
+        shell: powershell
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\DiskCleanerPro.ps1", [ref]$null, [ref]$errors)
+          if ($errors) {
+            foreach ($e in $errors) { Write-Host "::error file=DiskCleanerPro.ps1,line=$($e.Extent.StartLineNumber)::$($e.Message)" }
+            exit 1
+          }
+          Write-Host 'Syntaxe OK'
+
+      - name: Installer les outils (PSScriptAnalyzer, ps2exe)
+        shell: powershell
+        run: |
+          Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -Scope CurrentUser | Out-Null
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer, ps2exe -Scope CurrentUser -Force -SkipPublisherCheck
+
+      - name: Analyse statique (PSScriptAnalyzer)
+        shell: powershell
+        run: |
+          $all = Invoke-ScriptAnalyzer -Path .\DiskCleanerPro.ps1 -Severity Warning, Error
+          $all | Sort-Object Line | Format-Table Severity, Line, RuleName, Message -AutoSize -Wrap | Out-String -Width 220 | Write-Host
+          $errs = @($all | Where-Object Severity -eq 'Error')
+          foreach ($e in $errs) { Write-Host "::error file=DiskCleanerPro.ps1,line=$($e.Line)::$($e.RuleName): $($e.Message)" }
+          if ($errs.Count -gt 0) { exit 1 }
+
+      - name: Autotest du script (moteur, analyse réelle, interface)
+        shell: powershell
+        run: .\DiskCleanerPro.ps1 -SelfTest
+
+      - name: Construire l'exécutable
+        shell: powershell
+        run: |
+          $version = (Select-String -Path .\DiskCleanerPro.ps1 -Pattern "^\`$AppVersion\s*=\s*'([\d.]+)'").Matches[0].Groups[1].Value
+          Write-Host "Version $version"
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Invoke-ps2exe -inputFile .\DiskCleanerPro.ps1 -outputFile .\dist\DiskCleanerPro.exe -iconFile .\assets\icon.ico `
+            -noConsole -noOutput -noError -requireAdmin `
+            -title 'DiskCleaner Pro' -product 'DiskCleaner Pro' -description 'Nettoyeur de disque avancé pour Windows' `
+            -company 'N1c-0s' -copyright 'N1c-0s' -version "$version.0"
+          if (-not (Test-Path .\dist\DiskCleanerPro.exe)) { throw 'Exécutable non généré' }
+          Compress-Archive -Path .\DiskCleanerPro.ps1, '.\Lancer DiskCleaner Pro.bat', .\README.md, .\assets `
+            -DestinationPath .\dist\DiskCleanerPro-script.zip -Force
+
+      - name: Autotest de l'exécutable
+        shell: powershell
+        run: |
+          $p = Start-Process -FilePath .\dist\DiskCleanerPro.exe -ArgumentList '-SelfTest' -Wait -PassThru
+          Write-Host "Code de sortie : $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { exit 1 }
+          Remove-Item .\dist\*.png -ErrorAction SilentlyContinue
+
+      - name: Publier les fichiers du build
+        uses: actions/upload-artifact@v4
+        with:
+          name: DiskCleanerPro
+          path: |
+            dist/DiskCleanerPro.exe
+            dist/DiskCleanerPro-script.zip
+
+      - name: Publier les captures d'écran de l'autotest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: captures
+          path: capture-*.png
+          if-no-files-found: ignore
+
+      - name: Créer la release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: DiskCleaner Pro ${{ github.ref_name }}
+          files: |
+            dist/DiskCleanerPro.exe
+            dist/DiskCleanerPro-script.zip
+          body: |
+            ## Téléchargement
+
+            - **DiskCleanerPro.exe** : l'application, à lancer directement (droits administrateur demandés au démarrage).
+            - **DiskCleanerPro-script.zip** : la version script PowerShell (lancer « Lancer DiskCleaner Pro.bat »).
+
+            Windows SmartScreen peut afficher « Windows a protégé votre ordinateur » car l'exécutable n'est pas signé :
+            cliquez sur **Informations complémentaires**, puis **Exécuter quand même**.
+
+            Testé automatiquement sur Windows (moteur, analyse réelle de toutes les catégories, interface).

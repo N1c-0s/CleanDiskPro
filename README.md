@@ -1,10 +1,21 @@
 # CleanDisk Pro (DiskCleaner Pro)
 
+[![Vérification et build Windows](https://github.com/N1c-0s/CleanDiskPro/actions/workflows/build.yml/badge.svg)](https://github.com/N1c-0s/CleanDiskPro/actions/workflows/build.yml)
+
 Nettoyeur de disque avancé pour **Windows 10 / 11**, avec interface graphique. Il va plus loin que l'outil « Nettoyage de disque » de Windows. Rien à installer : il utilise PowerShell, déjà présent sur Windows.
 
 ## Installation
 
-1. Téléchargez le dépôt : bouton **Code → Download ZIP**, puis décompressez-le.
+**Le plus simple : l'application .exe**
+
+1. Ouvrez la page [**Releases**](https://github.com/N1c-0s/CleanDiskPro/releases/latest) et téléchargez **`DiskCleanerPro.exe`**.
+2. Double-cliquez dessus, puis acceptez la demande administrateur.
+
+> L'exécutable n'est pas signé. Si Windows SmartScreen affiche « Windows a protégé votre ordinateur », cliquez sur **Informations complémentaires**, puis sur **Exécuter quand même**.
+
+**Ou la version script**
+
+1. Téléchargez `DiskCleanerPro-script.zip` depuis la même page (ou **Code → Download ZIP**), puis décompressez-le.
 2. Double-cliquez sur **`Lancer DiskCleaner Pro.bat`**.
 3. Acceptez la demande administrateur. Sinon, l'outil démarre en mode limité et certains éléments sont grisés.
 
@@ -21,6 +32,7 @@ Nettoyeur de disque avancé pour **Windows 10 / 11**, avec interface graphique. 
 - **Applications** : Discord, Teams, Slack, VS Code, Steam, Spotify.
 - **Cartes graphiques** : caches de shaders NVIDIA, AMD et DirectX, restes d'installation de pilotes.
 - **Développement** : caches npm, Yarn, pnpm, pip, NuGet, Gradle.
+- **Carte du disque** : chaque dossier est un rectangle proportionnel à sa taille. On voit d'un coup d'œil où va l'espace ; un clic ouvre un dossier, un clic droit remonte.
 - **Gros fichiers** : liste les fichiers les plus volumineux d'un dossier, avec ouverture de l'emplacement et envoi à la corbeille.
 - **Nettoyage planifié** chaque semaine, avec un journal de chaque passage.
 
@@ -41,8 +53,19 @@ powershell -ExecutionPolicy Bypass -File DiskCleanerPro.ps1 -Auto
 
 Nettoie sans interface les éléments recommandés. Le résultat est écrit dans `%LOCALAPPDATA%\DiskCleanerPro\journal.log`.
 
+## Vérification automatique
+
+À chaque modification, GitHub Actions teste le programme sur une vraie machine Windows :
+
+- vérification de la syntaxe et analyse statique (PSScriptAnalyzer) ;
+- autotest (`-SelfTest`) : moteur de suppression sur des fichiers de test, protection contre les jonctions, analyse réelle de toutes les catégories, construction de l'interface et captures d'écran ;
+- construction de `DiskCleanerPro.exe` (ps2exe) et autotest de l'exécutable.
+
+Pour publier une nouvelle version : créer un tag `vX.Y.Z` ; la release et ses fichiers sont générés automatiquement.
+
 ## Fonctionnement technique
 
 - PowerShell 5.1 avec une interface WinForms.
 - Le moteur de scan et de suppression est en C#, compilé au lancement avec `Add-Type`.
 - Le travail se fait dans un runspace en arrière-plan, pour que l'interface ne se fige pas.
+- La carte du disque utilise l'algorithme « squarified treemap », dessiné par un contrôle WinForms en C#.
