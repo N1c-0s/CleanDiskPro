@@ -69,7 +69,7 @@ Nettoie sans interface les éléments recommandés. Le résultat est écrit dans
 - autotest (`-SelfTest`) : moteur de suppression sur des fichiers de test, protection contre les jonctions, analyse réelle de toutes les catégories, construction de l'interface et captures d'écran ;
 - construction de `DiskCleanerPro.exe` (ps2exe) et autotest de l'exécutable.
 
-Pour publier une nouvelle version : créer un tag `vX.Y.Z` ; la release et ses fichiers sont générés automatiquement.
+Pour publier une nouvelle version : créer une release `vX.Y.Z` sur GitHub ; l'exécutable, le zip et les captures sont ajoutés automatiquement.
 
 ## Fonctionnement technique
 
